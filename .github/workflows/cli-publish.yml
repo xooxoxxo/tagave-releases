@@ -1,0 +1,118 @@
+name: Publish tagave
+run-name: Publish ${{ inputs.inventory }} ${{ inputs.retry_tag }} build ${{ inputs.build }} sequence ${{ inputs.sequence }}
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Successful CLI release run ID on this main commit
+        required: false
+        type: string
+      retry_tag:
+        description: Promote an existing immutable cli-v release only, leave build blank
+        required: false
+        type: string
+      inventory:
+        description: Reviewed inventory SHA-256 from that run
+        required: true
+        type: string
+      sequence:
+        description: Next private site channel sequence starting at 1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+concurrency:
+  group: public-cli-publish
+  cancel-in-progress: false
+
+env:
+  RETRY_TAG: ${{ inputs.retry_tag }}
+  CLI_PUBLIC_KEY: ${{ vars.CLI_PUBLIC_KEY }}
+  EXPECTED: ${{ inputs.inventory }}
+  SEQUENCE: ${{ inputs.sequence }}
+
+jobs:
+  preview:
+    if: github.repository == 'xooxoxxo/tagave-releases' && github.ref == 'refs/heads/main' && github.ref_protected && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require this commit and a successful main build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.build }}
+        run: |
+          if [[ -n "$RETRY_TAG" ]]; then
+            [[ -z "$RUN" && "$RETRY_TAG" =~ ^cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            exit 0
+          fi
+          [[ "$RUN" =~ ^[0-9]+$ && "$SEQUENCE" =~ ^[1-9][0-9]*$ && "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" |
+            jq -e --arg sha "$GITHUB_SHA" '.head_sha==$sha and .head_branch=="main" and .event=="workflow_dispatch" and .conclusion=="success" and .path==".github/workflows/cli-release.yml"'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.retry_tag == ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build }}
+          name: cli-release
+          path: candidate
+      - run: node scripts/cli/publication.mjs preview >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: preview
+    environment: cli-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.retry_tag == ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build }}
+          name: cli-release
+          path: candidate
+      - name: Recheck provenance, sign and publish the complete version
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLI_RECORD_KEY: ${{ secrets.CLI_RECORD_KEY }}
+          CLI_POLICY_READ: ${{ secrets.CLI_POLICY_READ }}
+        run: node scripts/cli/publication.mjs publish
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cli-channel
+          path: decision.json
+          if-no-files-found: error
+          overwrite: true
+
+  tap:
+    needs: publish
+    environment: cli-tap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cli-channel
+      - name: Recheck anonymously before updating Formula/tagave.rb
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: node scripts/cli/publication.mjs tap
