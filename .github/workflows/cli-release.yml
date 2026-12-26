@@ -1,0 +1,296 @@
+name: CLI release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  # The version, and the licences that go into every archive.
+  prepare:
+    if: github.repository == 'xooxoxxo/tagave-releases' && github.ref == 'refs/heads/main' && github.ref_protected && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The summary shows it before the sign job asks for approval.
+      - name: Version
+        id: version
+        run: |
+          version="$(node scripts/cli/release.mjs version)"
+          echo "$version" >> "$GITHUB_OUTPUT"
+          printf '%s\ncommit=%s\nref=%s\n' "$version" "$GITHUB_SHA" "$GITHUB_REF" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rust toolchain
+        working-directory: cli
+        run: rustup toolchain install --no-self-update && cargo fetch --locked
+
+      - name: Crate age (5 days)
+        working-directory: cli
+        run: node ../scripts/cli/crate-age-check.mjs
+
+      - name: Check version availability and the reviewed source list
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          node scripts/cli/release.mjs preflight "$TAG"
+          node scripts/cli/source.mjs preflight
+
+      - name: Licences
+        run: |
+          scripts/cli/get-tool.sh cargo-about "$RUNNER_TEMP/tools"
+          scripts/cli/licenses.sh "$RUNNER_TEMP/tools/cargo-about"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: cli-licenses
+          path: cli/target/licenses
+          if-no-files-found: error
+          retention-days: 7
+
+  # No cache: what is released is compiled from the sources in Cargo.lock.
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        include:
+          # 22.04 for its glibc 2.35: Debian 12, Ubuntu 22.04 and later.
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ALSA headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
+      - name: Rust toolchain
+        working-directory: cli
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "$TARGET"
+          cargo fetch --locked
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: cli-licenses
+          path: cli/target/licenses
+
+      - name: dist
+        run: |
+          scripts/cli/get-tool.sh dist "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      # dist does not pass --locked. Offline, after cargo fetch --locked, only
+      # the versions in Cargo.lock are there.
+      - name: Build
+        working-directory: cli
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          dist build --artifacts=local --target="$TARGET"
+          git diff --exit-code -- Cargo.lock
+
+      - name: Check the binary
+        run: |
+          mkdir "$RUNNER_TEMP/check"
+          tar -xf "cli/target/distrib/tagave-$TARGET.tar.xz" -C "$RUNNER_TEMP/check"
+          scripts/cli/check-binary.sh "$RUNNER_TEMP/check/tagave-$TARGET/tagave" "$TARGET"
+
+          shasum -a 256 "cli/target/distrib/tagave-$TARGET.tar.xz" >> "$GITHUB_STEP_SUMMARY"
+
+      # The Intel Mac build does not run here without Rosetta.
+      - name: Run it
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          test "$("$RUNNER_TEMP/check/tagave-$TARGET/tagave" --version)" = "tagave ${TAG#cli-v}"
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          # "unsigned" for macOS: the sign job makes the ones that are released.
+          name: ${{ runner.os == 'macOS' && 'cli-unsigned' || 'cli-archive' }}-${{ matrix.target }}
+          path: cli/target/distrib/tagave-${{ matrix.target }}.tar.xz
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job with the Apple secrets. It compiles nothing, runs neither the
+  # binaries nor any tool from outside this repository and macOS, and restores
+  # no cache.
+  sign:
+    name: Sign ${{ needs.prepare.outputs.tag }} from ${{ github.sha }}
+    needs: [prepare, build]
+    environment: cli-signing
+    runs-on: macos-15
+    # Notarization alone may take 4 hours (sign-macos.sh).
+    timeout-minutes: 280
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require this commit still on main before signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+
+      - name: Ref and Apple secrets
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: scripts/cli/sign-macos.sh secrets
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: cli-unsigned-*
+          path: unsigned
+          merge-multiple: true
+
+      - name: Temporary keychain
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+        run: scripts/cli/sign-macos.sh keychain
+
+      - name: Sign and notarize
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: scripts/cli/sign-macos.sh sign unsigned signed
+
+      - name: Remove the keychain
+        if: always()
+        run: scripts/cli/sign-macos.sh cleanup
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: cli-archive-apple-darwin
+          path: signed/*.tar.xz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Installer, formula and checksums, from the archives as they are released.
+  assemble:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        working-directory: cli
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fetch --locked
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: cli-archive-*
+          path: archives
+          merge-multiple: true
+
+      - name: Assemble
+        run: node scripts/cli/release.mjs assemble archives release
+
+      - name: Syntax
+        run: |
+          sh -n release/tagave-installer.sh
+          ruby -c release/tagave.rb
+
+      - name: Bundle matching source and calculate the approval digest
+        run: |
+          mkdir candidate
+          mv release candidate/build
+          tag="$(node -p "require('./candidate/build/release.json').tag")"
+          node scripts/cli/source.mjs candidate/build "$tag" candidate/tagave-source.tar.gz
+          node scripts/cli/publication.mjs summary >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cli-release
+          path: candidate
+          if-no-files-found: error
+          retention-days: 7
+
+  # No environment, signing material or checkout in the native smoke tests.
+  install:
+    needs: [prepare, assemble]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cli-release
+          path: candidate
+      - name: ALSA runtime
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2
+      - name: Install and start this exact final archive
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/player-home"
+          export ARCHIVE="$PWD/candidate/build/tagave-$TARGET.tar.xz"
+          export FETCH_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/tagave-$TARGET.tar.xz"
+          mkdir -p "$HOME/mock"
+          cat > "$HOME/mock/curl" <<'STUB'
+          #!/bin/sh
+          set -eu
+          while [ "$1" != -o ]; do shift; done
+          test "$3" = "$FETCH_URL"
+          cp "$ARCHIVE" "$2"
+          STUB
+          chmod 755 "$HOME/mock/curl"
+          PATH="$HOME/mock:$PATH" sh candidate/build/tagave-installer.sh
+          program="$HOME/.local/bin/tagave"
+          tar -xOJf "$ARCHIVE" "tagave-$TARGET/tagave" | cmp - "$program"
+          test "$("$program" --version)" = "tagave ${TAG#cli-v}"
+
+  attest:
+    needs: install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cli-release
+          path: candidate
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            candidate/build/*
+            candidate/tagave-source.tar.gz
